@@ -1,9 +1,13 @@
 // src/utils/stockApi.js
 // 三軌報價策略（兼顧即時性與穩定度）：
-//   1. 盤中（週一~五 09:00-13:30 台北）→ 自架 Cloudflare Worker 轉發 TWSE MIS API
-//      → 取得即時盤中價（15 秒延遲，跟券商 app 等級）
-//   2. 盤外 → TWSE MI_INDEX 直連（當日收盤，無 proxy）
-//   3. 上櫃/興櫃或前兩軌查無 → FinMind TaiwanStockPrice（T-1 日線）
+//   1. 一律先走 Cloudflare Worker → TWSE MIS API
+//      · 盤中：即時盤中價 (15 秒延遲，跟券商 app 等級)
+//      · 盤後：當日最終收盤價 (MIS 盤後仍保留今日最後一筆成交)
+//   2. MIS 失敗或查無 → TWSE MI_INDEX 直連（僅上市，且 13:30-14:00 可能還是昨收）
+//   3. 興櫃或前兩軌都查無 → FinMind TaiwanStockPrice（T-1 日線）
+//
+// 註：之前版本用 isMarketOpen() 分盤中/盤外，結果 13:30-14:00 的 30 分鐘
+// 「真空期」MI_INDEX 還沒更新，會顯示昨收。改成一律先打 MIS 就沒這問題。
 
 const WORKER_URL = 'https://asset-stock-proxy.qscf11.workers.dev';
 const FINMIND_URL = 'https://api.finmindtrade.com/api/v4/data';
@@ -29,24 +33,7 @@ const parseNumber = (str) => {
     return parseFloat(String(str).replace(/,/g, ''));
 };
 
-// 判斷台股是否在盤中（週一~五 09:00-13:30 台北時間）
-const isMarketOpen = () => {
-    const now = new Date();
-    // 取得當下台北時區的「這一刻」字串，用 toLocaleString + en-CA 格式比較穩
-    const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Taipei',
-        weekday: 'short',
-        hour: '2-digit', minute: '2-digit', hour12: false,
-    }).formatToParts(now);
-    const map = {};
-    parts.forEach(p => { map[p.type] = p.value; });
-    const weekday = map.weekday; // Mon Tue Wed Thu Fri Sat Sun
-    if (weekday === 'Sat' || weekday === 'Sun') return false;
-    const hh = parseInt(map.hour, 10);
-    const mm = parseInt(map.minute, 10);
-    const totalMin = hh * 60 + mm;
-    return totalMin >= 9 * 60 && totalMin <= 13 * 60 + 30;
-};
+// isMarketOpen() 已不再需要 —— 一律先走 MIS 可同時涵蓋盤中與盤後。
 
 // === 股票清單（判斷市場別用） ===
 // 版本號：改動 getStockMeta 或 FinMind 清單解讀邏輯時 bump，
@@ -199,22 +186,20 @@ export const getTaiwanStockInfo = async (ticker) => {
     const meta = getStockMeta(ticker);
     const fallbackName = meta.name || `台股 ${ticker}`;
 
-    // 盤中走 MIS 即時
-    if (isMarketOpen()) {
-        try {
-            const misMap = await fetchMISRealtime([ticker]);
-            const hit = misMap.get(ticker);
-            if (hit) {
-                const name = hit.name || fallbackName;
-                priceCache.set(ticker, { price: hit.price, name, time: Date.now() });
-                return { price: hit.price, symbol: ticker, name };
-            }
-        } catch (err) {
-            console.warn('MIS 即時失敗，改走收盤:', err.message);
+    // 一律先走 MIS（盤中即時、盤後最終收盤都適用）
+    try {
+        const misMap = await fetchMISRealtime([ticker]);
+        const hit = misMap.get(ticker);
+        if (hit) {
+            const name = hit.name || fallbackName;
+            priceCache.set(ticker, { price: hit.price, name, time: Date.now() });
+            return { price: hit.price, symbol: ticker, name };
         }
+    } catch (err) {
+        console.warn('MIS 失敗，改走 TWSE MI_INDEX:', err.message);
     }
 
-    // 非盤中或 MIS 查無 → TWSE 當日收盤
+    // MIS 查無或失敗 → TWSE MI_INDEX（上市備援，可能 lag 到隔天 14:00）
     try {
         const closeMap = await fetchTWSEClose();
         const hit = closeMap.get(ticker);
@@ -258,37 +243,31 @@ export const batchGetStockPrices = async (tickers, onProgress) => {
 
     if (uncached.length === 0) return results;
 
-    const marketOpen = isMarketOpen();
     const stillMissing = [];
 
-    // 2. 盤中：批次打 MIS 透過 Worker 拿即時盤中價
-    if (marketOpen) {
-        try {
-            const misMap = await fetchMISRealtime(uncached);
-            for (const t of uncached) {
-                const hit = misMap.get(t);
-                if (hit) {
-                    const name = hit.name || getStockMeta(t).name || `台股 ${t}`;
-                    priceCache.set(t, { price: hit.price, name, time: Date.now() });
-                    results.set(t, { success: true, price: hit.price, name, symbol: t });
-                    completed++;
-                } else {
-                    stillMissing.push(t);
-                }
+    // 2. 一律先透過 Worker 批次打 MIS（盤中給即時、盤後給當日最終收盤）
+    try {
+        const misMap = await fetchMISRealtime(uncached);
+        for (const t of uncached) {
+            const hit = misMap.get(t);
+            if (hit) {
+                const name = hit.name || getStockMeta(t).name || `台股 ${t}`;
+                priceCache.set(t, { price: hit.price, name, time: Date.now() });
+                results.set(t, { success: true, price: hit.price, name, symbol: t });
+                completed++;
+            } else {
+                stillMissing.push(t);
             }
-            onProgress?.(completed, tickers.length);
-        } catch (err) {
-            console.warn('MIS 批次失敗，全退回收盤:', err.message);
-            stillMissing.push(...uncached);
         }
-    } else {
-        // 盤外：直接走 TWSE 當日收盤
+        onProgress?.(completed, tickers.length);
+    } catch (err) {
+        console.warn('MIS 批次失敗，全退回 MI_INDEX:', err.message);
         stillMissing.push(...uncached);
     }
 
     if (stillMissing.length === 0) return results;
 
-    // 3. TWSE MI_INDEX 當日收盤（上市）
+    // 3. TWSE MI_INDEX 當日收盤（上市備援，可能 lag 到隔天 14:00）
     let twseMap = null;
     try {
         twseMap = await fetchTWSEClose();
