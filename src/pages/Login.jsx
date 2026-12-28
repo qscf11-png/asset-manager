@@ -1,8 +1,20 @@
 import { useState } from 'react';
 import { Activity, AlertCircle } from 'lucide-react';
-import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
+import { signInWithPopup, signInWithRedirect, GoogleAuthProvider } from 'firebase/auth';
 import { auth } from '../config/firebase';
 import '../App.css';
+
+// iOS 的 PWA（加入主畫面）standalone 模式下 WebKit 不允許開 popup，
+// 連一般 iOS Safari 的 popup 也常被擋。這些情境必須用 signInWithRedirect。
+const shouldUseRedirect = () => {
+    if (typeof window === 'undefined') return false;
+    const ua = window.navigator.userAgent || '';
+    const isIOS = /iPad|iPhone|iPod/.test(ua) || (ua.includes('Mac') && 'ontouchend' in document);
+    const isStandalone =
+        window.navigator.standalone === true ||
+        window.matchMedia?.('(display-mode: standalone)').matches;
+    return isIOS || isStandalone;
+};
 
 export default function Login() {
     const [loading, setLoading] = useState(false);
@@ -14,11 +26,17 @@ export default function Login() {
             setError(null);
             const provider = new GoogleAuthProvider();
             provider.setCustomParameters({ prompt: 'select_account' });
+            if (shouldUseRedirect()) {
+                // 整頁跳轉去 Google 登入頁，登入完會跳回 App.jsx 再用 getRedirectResult 取回 user
+                await signInWithRedirect(auth, provider);
+                return; // 跳轉後不會回到這裡
+            }
             await signInWithPopup(auth, provider);
         } catch (err) {
             console.error("Google 登入失敗:", err);
             if (err.code !== 'auth/popup-closed-by-user') {
-                setError("登入失敗，請確認您的網路連線或稍後再試。");
+                const detail = err.code ? ` (${err.code})` : '';
+                setError(`登入失敗${detail}，請確認網路連線或稍後再試。`);
             }
         } finally {
             setLoading(false);

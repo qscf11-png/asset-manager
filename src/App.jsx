@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { LogOut, Activity } from 'lucide-react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signOut, getRedirectResult } from 'firebase/auth';
 import { auth } from './config/firebase';
 import Dashboard from './pages/Dashboard';
 import Login from './pages/Login';
@@ -13,6 +13,15 @@ function App() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    // iOS/PWA 走 signInWithRedirect，跳回來後必須呼叫 getRedirectResult
+    // 讓 Firebase 把 OAuth 回傳拼成 user，否則 onAuthStateChanged 不會觸發
+    getRedirectResult(auth).catch((err) => {
+      // auth/no-auth-event 代表本次載入不是從 redirect 回來，正常情況
+      if (err?.code && err.code !== 'auth/no-auth-event') {
+        console.error('getRedirectResult 失敗:', err.code, err.message);
+      }
+    });
+
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setLoading(false);
