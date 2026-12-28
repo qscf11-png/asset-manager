@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Activity, AlertCircle } from 'lucide-react';
 import { signInWithPopup, GoogleAuthProvider } from 'firebase/auth';
 import { auth } from '../config/firebase';
+import { isIOSStandalone, startStandaloneLogin } from '../config/standaloneAuth';
 import '../App.css';
 
 // 不可改用 signInWithRedirect：app 在 github.io、authDomain 在 firebaseapp.com，
@@ -11,13 +12,24 @@ const ERROR_MESSAGES = {
     'auth/popup-closed-by-user': '登入視窗已關閉，尚未完成登入。',
     'auth/cancelled-popup-request': '已有另一個登入視窗開啟中，請再試一次。',
     'auth/network-request-failed': '網路連線失敗，請確認網路後再試。',
+    'google/access_denied': '已取消 Google 登入。',
+    'standalone/state-mismatch': '登入逾時或已失效，請再試一次。',
 };
 
-export default function Login() {
+const formatError = (err) => {
+    const message = ERROR_MESSAGES[err.code] || '登入失敗，請稍後再試。';
+    return `${message}（${err.code || err.message}）`;
+};
+
+export default function Login({ initialError }) {
     const [loading, setLoading] = useState(false);
-    const [error, setError] = useState(null);
+    const [error, setError] = useState(initialError ? formatError(initialError) : null);
 
     const handleGoogleLogin = async () => {
+        if (isIOSStandalone()) {
+            startStandaloneLogin();
+            return;
+        }
         try {
             setLoading(true);
             setError(null);
@@ -26,8 +38,7 @@ export default function Login() {
             await signInWithPopup(auth, provider);
         } catch (err) {
             console.error("Google 登入失敗:", err);
-            const message = ERROR_MESSAGES[err.code] || '登入失敗，請稍後再試。';
-            setError(`${message}（${err.code || err.message}）`);
+            setError(formatError(err));
         } finally {
             setLoading(false);
         }
