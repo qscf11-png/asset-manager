@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { LogOut, Activity } from 'lucide-react';
-import { onAuthStateChanged, signOut, getRedirectResult } from 'firebase/auth';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './config/firebase';
 import Dashboard from './pages/Dashboard';
 import Login from './pages/Login';
@@ -13,43 +13,11 @@ function App() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // 清掉網址列可能殘留的 OAuth redirect 片段（iOS cookie 被擋時可能留在這）
-    // 不清掉的話下次載入會再嘗試處理同一個過期 state，又卡一次
-    if (window.location.hash && /access_token|id_token|state=/.test(window.location.hash)) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    }
-
-    // 保險超時：Firebase getRedirectResult 在 iOS third-party cookie 被擋時
-    // 可能永遠 pending 不 resolve，導致 onAuthStateChanged 一直不觸發、
-    // loading 永遠是 true，畫面卡在「載入中」。這裡 6 秒後強制進入登入頁。
-    const safetyTimeout = setTimeout(() => {
-      setLoading((prev) => {
-        if (prev) {
-          console.warn('Firebase Auth 初始化超時 6 秒，強制進入登入頁');
-        }
-        return false;
-      });
-    }, 6000);
-
-    // iOS/PWA 走 signInWithRedirect，跳回來後必須呼叫 getRedirectResult
-    // 讓 Firebase 把 OAuth 回傳拼成 user，否則 onAuthStateChanged 不會觸發
-    getRedirectResult(auth).catch((err) => {
-      // auth/no-auth-event 代表本次載入不是從 redirect 回來，正常情況
-      if (err?.code && err.code !== 'auth/no-auth-event') {
-        console.error('getRedirectResult 失敗:', err.code, err.message);
-      }
-    });
-
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      clearTimeout(safetyTimeout);
       setUser(currentUser);
       setLoading(false);
     });
-
-    return () => {
-      clearTimeout(safetyTimeout);
-      unsubscribe();
-    };
+    return () => unsubscribe();
   }, []);
 
   const handleLogout = async () => {
